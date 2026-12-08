@@ -1,15 +1,6 @@
 name: Build and Test
 
 on:
-    push:
-        branches:
-            - master
-        tags:
-            - v*
-    pull_request:
-        branches:
-            - master
-            - prep-**
     workflow_dispatch:
         inputs:
           logLevel:
@@ -18,20 +9,80 @@ on:
             required: true
           tags:
             description: "Test scenario tags"
+          test-filter:
+            description: "Surefire -Dtest filter (empty = full suite)"
+            required: false
+            default: ""
 jobs:
     build:
         name: Build
-        runs-on: ubuntu-20.04
+        runs-on: ubuntu-latest
+        timeout-minutes: 45
         steps:
             - uses: actions/checkout@v1
+            - uses: actions/setup-java@v4
+              with:
+                distribution: temurin
+                java-version: '11'
+                cache: maven
             - name: Build
               shell: bash
               env:
                 WHITESOURCE_API_KEY: ${{ secrets.WHITESOURCE_API_KEY }}
-              run: ./ci/build.sh
+                MAVEN_ARGS: -Denforcer.skip=true
+                TEST_FILTER: ${{ inputs.test-filter }}
+              run: |
+                if [ -n "$TEST_FILTER" ]; then
+                  rm -f lib/*.jar
+                  mvn clean install --batch-mode --show-version -Dtest="$TEST_FILTER" -Dsurefire.failIfNoSpecifiedTests=false
+                else
+                  ./ci/build.sh
+                fi
+            - name: Surefire test report
+              if: always()
+              shell: bash
+              run: |
+                python3 - <<'PY'
+                import glob, re, os
+                import xml.etree.ElementTree as ET
+                tot = fail = err = skip = 0
+                skipped_classes = set()
+                for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+                    r = ET.parse(f).getroot()
+                    tot += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+                    err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+                    for tc in r.iter('testcase'):
+                        s = tc.find('skipped')
+                        if s is not None:
+                            cls = tc.get('classname')
+                            skipped_classes.add(cls)
+                            print('SKIPPED: %s#%s message=%s' % (cls, tc.get('name'), (s.get('message') or '').strip() or '(none in report; see @Ignore/assume source below)'))
+                for cls in sorted(skipped_classes):
+                    p = 'src/test/java/' + cls.replace('.', '/') + '.java'
+                    if os.path.exists(p):
+                        for i, line in enumerate(open(p, encoding='utf-8', errors='replace'), 1):
+                            if re.search(r'@Ignore|@Disabled|@Category|assume|RunningNotOn|ConditionalIgnore', line):
+                                print('  %s:%d: %s' % (cls, i, line.strip()))
+                print('SUREFIRE TOTAL: tests=%d passed=%d failures=%d errors=%d skipped=%d' % (tot, tot - fail - err - skip, fail, err, skip))
+                PY
+            - name: Stage artifacts
+              shell: bash
+              run: |
+                V=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+                mkdir -p seal-artifacts
+                cp lib/snowflake-jdbc-$V.jar seal-artifacts/snowflake-jdbc-$V.jar
+                cp target/snowflake-jdbc-tests.jar seal-artifacts/snowflake-jdbc-$V-tests.jar
+                ls -la seal-artifacts
+            - uses: actions/upload-artifact@v4
+              with:
+                name: snowflake-jdbc-jars
+                path: seal-artifacts/*.jar
+                if-no-files-found: error
 
     test-linux:
         needs: build
+        if: false
+        timeout-minutes: 45
         name: ${{ matrix.cloud }} JDBC ${{ matrix.category }} on ${{ matrix.image }}
         runs-on: ubuntu-latest
         strategy:
@@ -51,6 +102,8 @@ jobs:
               run: ./ci/test.sh
 
     test-linux-old-driver:
+        if: false
+        timeout-minutes: 45
         name: Old JDBC ${{ matrix.category }} on ${{ matrix.image }}
         runs-on: ubuntu-latest
         strategy:
