@@ -5,7 +5,6 @@
 package net.snowflake.client.core;
 
 import com.amazonaws.Protocol;
-import com.amazonaws.http.apache.SdkProxyRoutePlanner;
 import java.io.Serializable;
 import org.apache.http.HttpException;
 import org.apache.http.HttpHost;
